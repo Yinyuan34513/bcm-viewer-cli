@@ -1,4 +1,5 @@
 target/
 .atomcode/
 h.txt
+fg.txt
 *.tmp

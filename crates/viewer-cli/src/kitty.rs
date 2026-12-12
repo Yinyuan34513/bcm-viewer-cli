@@ -120,3 +120,4 @@ pub fn clear_images() -> io::Result<()> {
     write!(out, "\x1b_Ga=d,d=A,q=2\x1b\\")?;
     out.flush()
 }
+

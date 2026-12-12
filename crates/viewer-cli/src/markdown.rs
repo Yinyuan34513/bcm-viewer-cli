@@ -19,6 +19,7 @@ pub struct MdLine {
 }
 
 impl MdLine {
+    #[cfg(test)]
     pub fn to_plain_string(&self) -> String {
         self.spans.iter().map(|s| s.text.as_str()).collect()
     }
@@ -370,6 +371,7 @@ pub fn sanitize_osc0_title(title: &str) -> String {
     title.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().to_string()
 }
 
+#[cfg(test)]
 pub fn osc0_title_sequence(title: &str) -> String { format!("\x1b]0;{}\x07", sanitize_osc0_title(title)) }
 
 pub fn osc8_open(url: &str) -> String { format!("\x1b]8;;{}\x07", sanitize_osc8_url(url)) }

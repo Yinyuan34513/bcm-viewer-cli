@@ -1,0 +1,13 @@
+[package]
+name = "bcapi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "编程猫 (codemao.cn) community API client: posts, replies, images, base64 transport"
+
+[dependencies]
+reqwest = { version = "0.12", features = ["json", "blocking"] }
+serde_json = "1"
+html2text = "0.6"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
