@@ -117,10 +117,14 @@ pub fn extract_images(html: &str) -> Vec<(String, String)> {
     out
 }
 
-/// HTML -> 纯文本（html2text + ESC 过滤 + 压缩空行）。
+/// HTML -> 纯文本（html2text + ESC 过滤 + 压缩空行 + base64 截断）。
 pub fn html_to_text(html: &str) -> String {
     let mut t = html2text::from_read(html.as_bytes(), 200);
     t = strip_escape_sequences(&t);
+    // 截断正文里的超长 base64 数据块，防止淹没终端（某些文章内嵌大量
+    // data:...;base64, 或裸 base64 串）。图片本体已由 extract_images 单独
+    // 提取走 Kitty 协议显示，这里的截断只影响文本占位。
+    t = truncate_base64_blobs(&t);
     let lines: Vec<&str> = t.lines().map(|l| l.trim_end()).collect();
     let mut out: Vec<String> = Vec::new();
     let mut prev_blank = false;
@@ -131,6 +135,78 @@ pub fn html_to_text(html: &str) -> String {
         prev_blank = blank;
     }
     out.join("\n")
+}
+
+/// base64 数据块保留阈值：超过此长度的连续 base64 字符段被截断为
+/// `[base64 数据已截断 N 字符]`。图片走 Kitty 协议显示，正文文本无需完整 base64。
+const BASE64_KEEP: usize = 120;
+
+/// 把文本里的超长连续 base64 字符段（[A-Za-z0-9+/=] 及 data URL 前缀）截断。
+/// 只处理"看起来是 base64 数据"的长串，普通中英文/代码不受影响。
+/// UTF-8 安全：单遍按 char 推进，多字节字符（中文等）原样保留。
+fn truncate_base64_blobs(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+
+    while !rest.is_empty() {
+        // 1) data URL 前缀（data:<mime>;base64,）：保留前缀，截断 payload
+        if let Some(prefix) = data_url_base64_prefix(rest) {
+            out.push_str(prefix);
+            let payload = &rest[prefix.len()..];
+            let payload_end = payload.find(|c: char| !is_b64_char(c as u8)).unwrap_or(payload.len());
+            let (kept, tail) = payload.split_at(payload_end);
+            if kept.chars().count() > BASE64_KEEP {
+                out.push_str(&format!("[base64 数据已截断 {} 字符]", kept.chars().count()));
+            } else {
+                out.push_str(kept);
+            }
+            rest = tail;
+            continue;
+        }
+
+        // 2) 单遍扫描：把 rest 切成"base64 串"与"其他"交替的 token，逐个处理
+        let mut run_end = 0usize; // 当前 token 起点
+        let mut in_run = is_b64_char(rest.as_bytes()[0]);
+        for (i, c) in rest.char_indices() {
+            let cur = is_b64_char(c as u8);
+            if cur != in_run {
+                // token 边界：结算 [run_end, i)
+                emit_token(&mut out, &rest[run_end..i], in_run);
+                run_end = i;
+                in_run = cur;
+            }
+        }
+        // 结算最后一个 token
+        emit_token(&mut out, &rest[run_end..], in_run);
+        return out;
+    }
+    out
+}
+
+/// 结算一个 token：base64 串且超长 -> 截断占位；否则原样保留。
+fn emit_token(out: &mut String, token: &str, is_b64: bool) {
+    if is_b64 && token.chars().count() > BASE64_KEEP {
+        out.push_str(&format!("[base64 数据已截断 {} 字符]", token.chars().count()));
+    } else {
+        out.push_str(token);
+    }
+}
+
+/// 若 s 以 data URL 的 base64 前缀开头（如 "data:image/png;base64,"），
+/// 返回该前缀（含逗号）；否则 None。
+fn data_url_base64_prefix(s: &str) -> Option<&str> {
+    let lower = s.to_ascii_lowercase();
+    if !lower.starts_with("data:") { return None; }
+    // 找逗号：data:<mime>;base64,<payload>
+    let comma = lower.find(',')?;
+    let meta = &lower[..comma];
+    if !meta.contains(";base64") { return None; }
+    Some(&s[..comma + 1])
+}
+
+/// 是否为 base64 字符集（含 padding 与 URL-safe 变体）。
+fn is_b64_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=' || b == b'-' || b == b'_'
 }
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
@@ -288,6 +364,44 @@ pub fn fetch_replies_data(client: &reqwest::blocking::Client, id: &str, page: u3
 mod tests {
     use super::*;
     use base64::Engine as _;
+
+    #[test]
+    fn truncate_base64_raw_text_blob() {
+        // 真实淹没路径：正文文本里直接内嵌的超长 base64 串（非 <img src>，
+        // html2text 会把 <img src> 转成 [alt] 占位符，src 不进文本）。
+        let long = "A".repeat(500);
+        let text = truncate_base64_blobs(&format!("前文 {} 后文", long));
+        assert!(text.contains("[base64 数据已截断 500 字符]"), "truncated: {}", text);
+        assert!(text.contains("前文"), "context kept: {}", text);
+        assert!(text.contains("后文"), "context kept: {}", text);
+        assert!(!text.contains(&long), "raw blob removed: {}", text);
+    }
+
+    #[test]
+    fn truncate_base64_data_url_in_text() {
+        // data URL 若出现在文本节点（而非 img src），前缀保留、payload 截断
+        let long = "A".repeat(300);
+        let text = truncate_base64_blobs(&format!("data:image/png;base64,{} end", long));
+        assert!(text.starts_with("data:image/png;base64,"), "prefix kept: {}", text);
+        assert!(text.contains("[base64 数据已截断 300 字符]"), "payload truncated: {}", text);
+        assert!(text.ends_with(" end"), "tail kept: {}", text);
+    }
+
+    #[test]
+    fn truncate_base64_short_stays_intact() {
+        // 短 base64 串（<120）不截断，避免误伤普通文本
+        let short = "QUJD";
+        let text = truncate_base64_blobs(&format!("token {}", short));
+        assert!(text.contains(short), "short kept: {}", text);
+        assert!(!text.contains("截断"), "not truncated: {}", text);
+    }
+
+    #[test]
+    fn truncate_base64_plain_text_unaffected() {
+        // 普通中英文/代码不含超长 base64 串，原样保留
+        let plain = "你好 world，function foo() { return 1; } 这是一段普通中文文本。";
+        assert_eq!(truncate_base64_blobs(plain), plain);
+    }
 
     #[test]
     fn strip_escape_removes_injected_seqs() {
