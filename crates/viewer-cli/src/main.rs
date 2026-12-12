@@ -1210,8 +1210,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         }
     }
-    // 省略 ID 时用默认 546774（与官方 HTML 版示例帖一致）
-    let initial = args.first().cloned().unwrap_or_else(|| "546774".into());
+    // 省略 ID 时用默认 546774（与官方 HTML 版示例帖一致）。
+    // 过滤掉 --force-kitty 等选项，避免被当成帖子 ID。
+    let initial = args.iter()
+        .find(|a| !a.starts_with("--") && !a.starts_with('-'))
+        .cloned()
+        .unwrap_or_else(|| "546774".into());
+
+    // Kitty 终端检测：本程序依赖 Kitty 图形/键盘协议，非 Kitty 拒绝启动。
+    // --force-kitty 可跳过检测（调试用）。
+    if !args.iter().any(|a| a == "--force-kitty") {
+        let (is_kitty, detail) = kitty::detect_kitty();
+        if !is_kitty {
+            eprintln!("bcm-viewer-cli: 需要 Kitty 终端（图形/键盘协议依赖）。");
+            eprintln!("  检测详情: {}", detail);
+            eprintln!("  请在 Kitty 中运行，或用 --force-kitty 跳过检测（图片将不显示）。");
+            std::process::exit(1);
+        }
+    }
 
     enable_raw_mode()?;
     let mut out = stdout();

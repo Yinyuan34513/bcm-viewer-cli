@@ -121,3 +121,39 @@ pub fn clear_images() -> io::Result<()> {
     out.flush()
 }
 
+/// 检测当前终端是否为 Kitty（本程序依赖 Kitty 图形/键盘协议，非 Kitty 应拒绝启动）。
+///
+/// 只用**无副作用**的环境信号判定（不发任何转义查询，避免探测序列泄漏到屏幕、
+/// 或阻塞 stdin）：
+///   1. `KITTY_WINDOW_ID` —— Kitty 必设，最强判据
+///   2. `TERM` 含 "kitty"（如 xterm-kitty）—— 弱信号
+///   3. `TERM_PROGRAM` 含 "kitty" —— 弱信号
+///
+/// 返回 (is_kitty, detail)。detail 供启动提示展示。
+///
+/// 注意：此前版本会发图形查询 `ESC_G i=1,q=2` 探测，但 `i=1` 在 Kitty 协议里是
+/// "用占位符显示一张 1x1 图"（会把 `Gi=1,q=2` 打印到屏幕、还可能显示垃圾图），
+/// 且查询输出会混入 TUI 渲染流，故已移除。环境信号对 Kitty 已足够可靠。
+pub fn detect_kitty() -> (bool, String) {
+    // 1) KITTY_WINDOW_ID：Kitty 一定设置，最强判据
+    if let Ok(v) = std::env::var("KITTY_WINDOW_ID") {
+        if !v.is_empty() {
+            return (true, format!("KITTY_WINDOW_ID={}", v));
+        }
+    }
+    // 2) TERM 含 kitty（xterm-kitty 等）
+    if let Ok(t) = std::env::var("TERM") {
+        if t.contains("kitty") {
+            return (true, format!("TERM={}", t));
+        }
+    }
+    // 3) TERM_PROGRAM 含 kitty
+    if let Ok(tp) = std::env::var("TERM_PROGRAM") {
+        if tp.to_ascii_lowercase().contains("kitty") {
+            return (true, format!("TERM_PROGRAM={}", tp));
+        }
+    }
+    let term = std::env::var("TERM").unwrap_or_else(|_| "<unset>".to_string());
+    (false, format!("no Kitty signal (no KITTY_WINDOW_ID; TERM={})", term))
+}
+
