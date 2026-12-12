@@ -1240,9 +1240,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.input = initial;
     // 启动即载入指定帖子（默认 546774，与官方 HTML 版示例帖一致）。
     app.load();
+    // TUI 主体包在闭包里：无论正常退出还是 `?` 错误传播，都走下面的清理，
+    // 防止终端留在 alternate screen / raw mode / 鼠标捕获里（fg.txt 泄漏的根因）。
+    let result = run_tui(&mut app, &mut terminal);
+
+    // 退出清理：恢复终端状态（忽略清理自身的错误，确保尽量执行）
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture);
+    kitty::disable_keyboard_protocol();
+    let _ = kitty::clear_images();
+    let _ = terminal.show_cursor();
+
+    result
+}
+
+fn run_tui(app: &mut App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<(), Box<dyn std::error::Error>> {
     let result = loop {
         app.drain_worker();
-        app.render(&mut terminal)?;
+        app.render(terminal)?;
         if !event::poll(Duration::from_millis(120))? { continue; }
         // 重要：每次 poll 只 read 一个事件，用 match 分发。
         // （不能连读两次 event::read()：第一次会消费并丢弃不匹配的事件。）
@@ -1406,11 +1421,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
-    kitty::disable_keyboard_protocol();
-    let _ = kitty::clear_images();
-    terminal.show_cursor()?;
     result
 }
 
