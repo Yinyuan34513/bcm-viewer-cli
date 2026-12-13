@@ -114,6 +114,8 @@ struct App {
     search_match_lines: Option<Vec<usize>>,
     /// 评论输入模式：a 进入，专用评论输入区（右侧评论栏底部）输入，Enter 发送（需登录）
     commenting: bool,
+    /// 帖子 ID 输入栏聚焦：i 进入（默认全局模式，光标隐藏、字符键=快捷键）
+    input_focused: bool,
     /// 专用评论输入区文本（与顶部 input 栏分离）
     comment_input: String,
     /// 评论输入区在屏幕上的矩形（供鼠标点击聚焦/光标定位）
@@ -142,6 +144,7 @@ impl App {
             search_match_lines: None,
             search_results: None, search_sel: 0, search_loading: false,
             commenting: false, comment_input: String::new(), comment_input_rect: Rect::new(0, 0, 0, 0),
+            input_focused: false,
             replying: false,
             selection: None, selection_pane: None, select_alt: false, screen_text: Vec::new(), notice: None,
             client: reqwest::blocking::Client::new(),
@@ -701,6 +704,7 @@ impl App {
     fn start_search(&mut self) {
         if self.lightbox.is_some() { return; }
         self.searching = true;
+        self.input_focused = false; // 搜索模式接管输入，退出 ID 栏聚焦
         self.input = self.search_query.clone();
         self.status = "搜索：输入关键词，Enter 确认，Esc 取消（n/N 跳转匹配）".into();
     }
@@ -710,6 +714,7 @@ impl App {
     fn start_comment(&mut self) {
         if self.lightbox.is_some() || self.post.is_none() { return; }
         self.commenting = true;
+        self.input_focused = false; // 评论模式接管输入，退出 ID 栏聚焦
         self.comment_input.clear();
         self.status = "评论：在底部输入区输入，Enter 发送，Esc 取消（需登录；未登录请先 --login）".into();
     }
@@ -719,6 +724,14 @@ impl App {
         self.commenting = false;
         self.comment_input.clear();
         self.status = "已取消评论".into();
+    }
+
+    /// 自动启用评论模式：焦点切到评论栏（Tab / 滚轮命中评论区）时自动进入
+    /// 评论输入态，无需再按 a。已在评论态或无帖子时不重复触发。
+    fn auto_enable_comment(&mut self) {
+        if self.commenting || self.post.is_none() || self.lightbox.is_some() { return; }
+        self.start_comment();
+        self.status = "评论模式已自动开启（焦点在评论栏）：输入内容，Enter 发送，Esc 取消".into();
     }
 
     /// 发送评论：把专用评论输入区文本作为回复发到当前帖子。worker 线程执行，
@@ -930,16 +943,27 @@ impl App {
                 ])
                 .split(size);
 
-            // 输入栏（搜索/评论模式下标题变化）
+            // 输入栏（搜索模式标题变化；帖子 ID 栏仅 input_focused 时显示光标）
             let input_title = if self.searching { " 搜索 (Enter 确认 / Esc 取消) " }
                 else if self.commenting { " 评论 (Enter 发送 / Esc 取消，需登录) " }
-                else { " 帖子 ID / 链接 (Enter 读取) " };
+                else if self.input_focused { " 帖子 ID / 链接 (i 退出输入 / Enter 读取) " }
+                else { " 帖子 ID / 链接 (i 输入 / Enter 读取) " };
             let input = Paragraph::new(self.input.as_str())
                 .style(Style::default().fg(Color::White))
                 .block(Block::default().borders(Borders::ALL).title(input_title)
-                    .border_style(Style::default().fg(if self.searching { Color::Magenta } else if self.commenting { Color::Green } else { Color::Yellow })));
+                    .border_style(Style::default().fg(if self.searching { Color::Magenta } else if self.commenting { Color::Green } else if self.input_focused { Color::Yellow } else { Color::DarkGray })));
             f.render_widget(input, chunks[0]);
-            f.set_cursor_position((chunks[0].x + 1 + self.input.chars().count() as u16, chunks[0].y + 1));
+            // 光标仅在实际输入态显示：搜索/评论模式，或 ID 栏聚焦。
+            // 默认全局模式下隐藏光标（ratatui 默认隐藏，无需显式 hide）。
+            if self.searching || self.commenting || self.input_focused {
+                let cursor_x = if self.commenting {
+                    // 评论模式：光标在底部评论输入区（下面渲染）
+                    chunks[0].x + 1
+                } else {
+                    chunks[0].x + 1 + self.input.chars().count() as u16
+                };
+                f.set_cursor_position((cursor_x, chunks[0].y + 1));
+            }
 
             // 状态栏 + Marquee：长状态自动横向滚动
             let status_width = chunks[1].width.saturating_sub(4) as usize;
@@ -1129,7 +1153,7 @@ impl App {
             }
             // 快捷键提示
             let help = Paragraph::new(
-                "Enter:读取/打开/发送评论  /:搜全站帖子  a:写评论  j/k:选择  n/N:文内匹配  拖鼠标:框选  y:复制  ↓/↑:滚动  Tab:切换  Ctrl+X:Abort  m:回复  g:图片  Esc:取消/退出"
+                "Enter:读取/打开/发送评论  i:输入ID/链接  /:搜全站帖子  a:写评论  j/k:选择  n/N:文内匹配  拖鼠标:框选  y:复制  ↓/↑:滚动  Tab:切换  Ctrl+X:Abort  m:回复  g:图片  Esc:取消/退出"
             ).style(Style::default().fg(Color::DarkGray));
             f.render_widget(help, chunks[3]);
 
@@ -1207,13 +1231,18 @@ bcm-viewer-cli — 编程猫社区文章查看器（TUI + Kitty 图形/键盘协
 
 快捷键（运行后）:
   Enter           读取输入框里的 ID/链接；评论模式下发送评论
+  i               输入模式：聚焦帖子 ID/链接栏（字符键入 ID；i/Esc 回到全局）
   a               写评论（进入评论输入模式，Enter 发送；需先 --login）
+                  Tab/滚轮聚焦评论栏时自动开启评论模式（无需按 a）
   ↑ / ↓           滚动正文
   m               加载更多回复
   鼠标点击图片     打开灯箱（Kitty 高 z-index 大图 + 暗色遮罩）
   灯箱内点击/Esc   关闭灯箱
   g               切换 Kitty 图片模式
   Esc / Ctrl+Q    退出
+
+  默认全局模式：光标隐藏，字符键 = 快捷键（m/g//、a、j/k、n/N 等）。
+  仅 i / a / / 进入对应输入态时字符键才键入文本。
 
 示例:
   bcm-viewer-cli --help
@@ -1698,6 +1727,7 @@ fn run_tui(app: &mut App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>)
                             if rect_contains(app.comments_rect, m.column, m.row) {
                                 app.scroll_comments(delta);
                                 app.focused_pane = Pane::Comments;
+                                app.auto_enable_comment(); // 滚轮命中评论栏：自动开评论模式
                             } else if rect_contains(app.article_rect, m.column, m.row) {
                                 app.scroll_article(delta);
                                 app.focused_pane = Pane::Article;
@@ -1777,6 +1807,7 @@ fn run_tui(app: &mut App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>)
                     KeyCode::Char('=') if key.modifiers.contains(KeyModifiers::CONTROL) => app.scroll_focused(1),
                     KeyCode::Esc => {
                         if app.commenting { app.stop_comment(); }
+                        else if app.input_focused { app.input_focused = false; app.status = "已退出输入（全局模式：字符键=快捷键）".into(); }
                         else if app.search_results.is_some() { app.clear_search(); }
                         else if app.searching { app.clear_search(); }
                         else if app.dismissed_notice() { /* 关闭通知，不退出 */ }
@@ -1789,27 +1820,41 @@ fn run_tui(app: &mut App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>)
                     KeyCode::Enter if app.searching => app.confirm_search(),
                     // 评论模式：Enter 发送评论（需登录）
                     KeyCode::Enter if app.commenting => app.send_comment(),
-                    KeyCode::Tab if app.lightbox.is_none() && !app.searching => {
-                        app.focused_pane = match app.focused_pane { Pane::Article => Pane::Comments, Pane::Comments => Pane::Article };
+                    // ID 栏聚焦模式：Enter 读取帖子
+                    KeyCode::Enter if app.input_focused => app.load(),
+                    KeyCode::Tab if app.lightbox.is_none() && !app.searching && !app.commenting => {
+                        let next = match app.focused_pane { Pane::Article => Pane::Comments, Pane::Comments => Pane::Article };
+                        app.focused_pane = next;
+                        // 自动启用：Tab 切到评论栏时自动进入评论输入态
+                        if next == Pane::Comments { app.auto_enable_comment(); }
                     }
-                    KeyCode::BackTab if app.lightbox.is_none() && !app.searching => {
-                        app.focused_pane = match app.focused_pane { Pane::Article => Pane::Comments, Pane::Comments => Pane::Article };
+                    KeyCode::BackTab if app.lightbox.is_none() && !app.searching && !app.commenting => {
+                        let next = match app.focused_pane { Pane::Article => Pane::Comments, Pane::Comments => Pane::Article };
+                        app.focused_pane = next;
+                        if next == Pane::Comments { app.auto_enable_comment(); }
                     }
-                    KeyCode::Enter if !app.searching && !app.commenting => app.load(),
-                    KeyCode::Char('m') => app.load_replies(),
-                    // 搜索：/ 进入搜索模式（非搜索/评论态、非灯箱、无选区时）
-                    KeyCode::Char('/') if !app.searching && !app.commenting && app.lightbox.is_none() && app.selection.is_none() => app.start_search(),
-                    // 评论：a 进入评论输入模式（已加载帖子、非搜索/评论态、非灯箱时）
-                    KeyCode::Char('a') if !app.searching && !app.commenting && app.lightbox.is_none() && app.selection.is_none() && !key.modifiers.contains(KeyModifiers::CONTROL) => app.start_comment(),
-                    // n / N 跳转下一个 / 上一个匹配（有查询词时）
-                    KeyCode::Char('n') if !app.searching && app.search_results.is_none() && !app.search_query.is_empty() && !key.modifiers.contains(KeyModifiers::CONTROL) => app.cycle_search_match(1),
-                    KeyCode::Char('N') if !app.searching && app.search_results.is_none() && !app.search_query.is_empty() && !key.modifiers.contains(KeyModifiers::CONTROL) => app.cycle_search_match(-1),
+                    KeyCode::Enter if !app.searching && !app.commenting && !app.input_focused => app.load(),
+                    // 单字符快捷键守卫：输入态（搜索/评论/ID 聚焦）下不触发，
+                    // 字符键入路由到下方 Char(c) 臂（键入字符而非执行快捷键）。
+                    KeyCode::Char('m') if !app.input_focused && !app.searching && !app.commenting => app.load_replies(),
+                    // 搜索：/ 进入搜索模式（非搜索/评论/聚焦态、非灯箱、无选区时）
+                    KeyCode::Char('/') if !app.searching && !app.commenting && !app.input_focused && app.lightbox.is_none() && app.selection.is_none() => app.start_search(),
+                    // 评论：a 进入评论输入模式（已加载帖子、非搜索/评论/聚焦态、非灯箱时）
+                    KeyCode::Char('a') if !app.searching && !app.commenting && !app.input_focused && app.lightbox.is_none() && app.selection.is_none() && !key.modifiers.contains(KeyModifiers::CONTROL) => app.start_comment(),
+                    // i：全局模式下聚焦 ID 输入栏；聚焦模式下退出聚焦（回到全局）
+                    KeyCode::Char('i') if app.input_focused => { app.input_focused = false; app.status = "已退出输入（全局模式：字符键=快捷键）".into(); }
+                    KeyCode::Char('i') if !app.searching && !app.commenting && !key.modifiers.contains(KeyModifiers::CONTROL) => { app.input_focused = true; app.status = "帖子 ID 输入：输入 ID/链接，Enter 读取，i/Esc 退出".into(); }
+                    // n / N 跳转下一个 / 上一个匹配（有查询词时、非聚焦/搜索/评论态）
+                    KeyCode::Char('n') if !app.searching && !app.commenting && !app.input_focused && app.search_results.is_none() && !app.search_query.is_empty() && !key.modifiers.contains(KeyModifiers::CONTROL) => app.cycle_search_match(1),
+                    KeyCode::Char('N') if !app.searching && !app.commenting && !app.input_focused && app.search_results.is_none() && !app.search_query.is_empty() && !key.modifiers.contains(KeyModifiers::CONTROL) => app.cycle_search_match(-1),
                     // 有选区时 y 复制；Esc 取消选区（无选区时 Esc 才退出）
                     KeyCode::Char('y') if app.selection.is_some() && !key.modifiers.contains(KeyModifiers::CONTROL) => {
                         let text = app.selected_text(&app.screen_text);
                         app.copy_selection(&text);
                     }
-                    KeyCode::Char('g') => {
+                    // g 切换 Kitty 图片模式：仅全局模式（非输入态）触发；
+                    // 输入态（ID/搜索/评论聚焦）下 g 键入字符（修复"输入 g 误切 KGP"）
+                    KeyCode::Char('g') if !app.input_focused && !app.searching && !app.commenting => {
                         app.image_mode = !app.image_mode;
                         if app.image_mode {
                             if app.post.is_some() {
@@ -1822,37 +1867,44 @@ fn run_tui(app: &mut App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>)
                             app.status = "Kitty 图片模式: 关".into();
                         }
                     }
-                    KeyCode::Char('i') => {
-                        if app.image_mode { app.status = "图片会随正文里的占位符自动显示（g 切换）".into(); }
-                        else { app.status = "按 g 开启 Kitty 图片模式".into(); }
-                    }
                     KeyCode::Char(' ') if app.lightbox.is_some() => { let _ = app.change_lightbox(1); }
                     KeyCode::Char('j') | KeyCode::Char('n') if app.lightbox.is_some() => { let _ = app.change_lightbox(1); }
                     KeyCode::Char('k') | KeyCode::Char('p') if app.lightbox.is_some() => { let _ = app.change_lightbox(-1); }
                     KeyCode::Char('l') if app.lightbox.is_some() => { let _ = app.change_lightbox(1); }
                     KeyCode::Char('h') if app.lightbox.is_some() => { let _ = app.change_lightbox(-1); }
                     // 有搜索结果列表时 j/k 移动高亮（须在 Char(c) 通配臂之前）
-                    KeyCode::Char('j') if app.search_results.is_some() && !key.modifiers.contains(KeyModifiers::CONTROL) => app.move_search_sel(1),
-                    KeyCode::Char('k') if app.search_results.is_some() && !key.modifiers.contains(KeyModifiers::CONTROL) => app.move_search_sel(-1),
+                    KeyCode::Char('j') if !app.input_focused && app.search_results.is_some() && !key.modifiers.contains(KeyModifiers::CONTROL) => app.move_search_sel(1),
+                    KeyCode::Char('k') if !app.input_focused && app.search_results.is_some() && !key.modifiers.contains(KeyModifiers::CONTROL) => app.move_search_sel(-1),
                     // 评论模式：所有字符键入路由到专用评论输入区（含 a/m/g 等字母）
                     KeyCode::Char(c) if app.commenting => {
                         if key.modifiers.contains(KeyModifiers::CONTROL) { continue; }
                         app.comment_input.push(c);
                     }
-                    KeyCode::Char(c) => {
+                    // ID 栏聚焦模式：字符键入路由到 input（帖子 ID/链接）
+                    KeyCode::Char(c) if app.input_focused => {
                         if key.modifiers.contains(KeyModifiers::CONTROL) { continue; }
-                        if app.searching { app.input.push(c); } else { app.input.push(c); }
+                        app.input.push(c);
+                    }
+                    // 搜索模式：字符键入路由到 input（查询词）
+                    KeyCode::Char(c) if app.searching => {
+                        if key.modifiers.contains(KeyModifiers::CONTROL) { continue; }
+                        app.input.push(c);
+                    }
+                    // 全局模式（默认）：字符键不键入任何输入栏——快捷键已在上方
+                    // 各臂处理；未匹配的字符静默忽略，防止"始终聚焦 ID 栏"的 bug。
+                    KeyCode::Char(c) => {
+                        let _ = c; // 全局模式：忽略（快捷键见上方各臂）
                     }
                     KeyCode::Backspace if app.commenting => { app.comment_input.pop(); }
-                    KeyCode::Backspace if app.lightbox.is_none() => { app.input.pop(); }
+                    KeyCode::Backspace if app.input_focused || app.searching => { app.input.pop(); }
                     KeyCode::Down if app.lightbox.is_some() => { let _ = app.change_lightbox(1); }
                     KeyCode::Up if app.lightbox.is_some() => { let _ = app.change_lightbox(-1); }
                     KeyCode::Right | KeyCode::PageDown if app.lightbox.is_some() => { let _ = app.change_lightbox(1); }
                     KeyCode::Left | KeyCode::PageUp if app.lightbox.is_some() => { let _ = app.change_lightbox(-1); }
-                    KeyCode::Down if app.search_results.is_some() => app.move_search_sel(1),
-                    KeyCode::Up if app.search_results.is_some() => app.move_search_sel(-1),
-                    KeyCode::Down => app.scroll_focused(if key.modifiers.contains(KeyModifiers::CONTROL) { 1 } else { 3 }),
-                    KeyCode::Up => app.scroll_focused(if key.modifiers.contains(KeyModifiers::CONTROL) { -1 } else { -3 }),
+                    KeyCode::Down if !app.input_focused && app.search_results.is_some() => app.move_search_sel(1),
+                    KeyCode::Up if !app.input_focused && app.search_results.is_some() => app.move_search_sel(-1),
+                    KeyCode::Down if !app.input_focused => app.scroll_focused(if key.modifiers.contains(KeyModifiers::CONTROL) { 1 } else { 3 }),
+                    KeyCode::Up if !app.input_focused => app.scroll_focused(if key.modifiers.contains(KeyModifiers::CONTROL) { -1 } else { -3 }),
                     KeyCode::PageDown => app.scroll_focused(20),
                     KeyCode::PageUp => app.scroll_focused(-20),
                     KeyCode::Home => app.scroll_to_start(),
@@ -1860,6 +1912,18 @@ fn run_tui(app: &mut App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>)
                     KeyCode::Left if app.lightbox.is_some() => { let _ = app.change_lightbox(-1); }
                     KeyCode::Right if app.lightbox.is_some() => { let _ = app.change_lightbox(1); }
                     _ => {}
+                }
+            }
+            // Bracketed paste：终端/IME 一次性提交的文本（部分 IME 组合确认、
+            // 或鼠标粘贴）以 Event::Paste 到达。按输入态路由：
+            // 评论模式 -> 评论输入区；ID/搜索聚焦 -> input 栏。全局模式忽略。
+            Event::Paste(t) => {
+                if app.lightbox.is_some() {
+                    // 灯箱模式不接收文本
+                } else if app.commenting {
+                    app.comment_input.push_str(&t);
+                } else if app.input_focused || app.searching {
+                    app.input.push_str(&t);
                 }
             }
             Event::Resize(cols, rows) => { app.on_resize(cols, rows); terminal.clear()?; }

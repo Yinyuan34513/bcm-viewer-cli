@@ -57,10 +57,64 @@ async function loadPlaywright() {
   process.exit(2);
 }
 
+// 发现可用的 chromium 可执行文件：playwright 版本与已缓存浏览器版本可能不匹配
+// （如 playwright 1.55 期望 chromium-1187，但本机只有 1248/1259），导致
+// "Executable doesn't exist" 启动失败。按优先级探测：
+//   1. BCM_CHROME_PATH 环境变量（显式指定，最高优先）
+//   2. 系统 Chrome/Chromium（command -v google-chrome / chromium / chromium-browser）
+//   3. ~/.cache/ms-playwright/chromium-* 里版本号最大的（含 chrome-linux64/chrome
+//      与 chrome-linux/chrome 两种目录结构）
+function findChromium() {
+  const req = createRequire(import.meta.url);
+  const fs = req('node:fs');
+  const path = req('node:path');
+  const { execSync } = req('node:child_process');
+
+  // 1) 显式环境变量
+  if (process.env.BCM_CHROME_PATH) {
+    const p = process.env.BCM_CHROME_PATH;
+    if (fs.existsSync(p)) return p;
+    log(`[bcm-login] BCM_CHROME_PATH 指向的文件不存在: ${p}（忽略，继续自动发现）`);
+  }
+
+  // 2) 系统浏览器
+  for (const cmd of ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser']) {
+    try {
+      const out = execSync(`command -v ${cmd}`, { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+      if (out && fs.existsSync(out)) return out;
+    } catch { /* not found */ }
+  }
+
+  // 3) playwright 缓存目录：取版本号最大的 chromium-*
+  const cacheRoot = path.join(process.env.HOME || '~', '.cache', 'ms-playwright');
+  try {
+    const entries = fs.readdirSync(cacheRoot)
+      .filter(n => /^chromium-\d+$/.test(n))
+      .sort((a, b) => parseInt(b.split('-')[1]) - parseInt(a.split('-')[1]));
+    for (const name of entries) {
+      for (const rel of ['chrome-linux64/chrome', 'chrome-linux/chrome']) {
+        const p = path.join(cacheRoot, name, rel);
+        if (fs.existsSync(p)) return p;
+      }
+    }
+  } catch { /* cache dir missing */ }
+
+  return null;
+}
+
 async function main() {
   const { chromium } = await loadPlaywright();
+  // playwright 版本可能与缓存浏览器版本不匹配，显式指定可执行文件路径兜底
+  const chromePath = findChromium();
+  const launchOpts = { headless: false };
+  if (chromePath) {
+    launchOpts.executablePath = chromePath;
+    log(`[bcm-login] 使用 chromium: ${chromePath}`);
+  } else {
+    log('[bcm-login] 未找到可用 chromium，尝试 playwright 默认路径（可能失败）');
+  }
   log(`[bcm-login] 打开登录页: ${LOGIN_URL}`);
-  const browser = await chromium.launch({ headless: false });
+  const browser = await chromium.launch(launchOpts);
   const context = await browser.newContext();
   const page = await context.newPage();
   await page.goto(LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });

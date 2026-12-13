@@ -386,19 +386,19 @@ pub fn fetch_search(client: &reqwest::blocking::Client, keyword: &str, page: u32
         limit,
         page.max(1),
     );
-    let body = client.get(&url)
+    let resp = client.get(&url)
         .header("Accept", "application/json")
         .header("Referer", "https://shequ.codemao.cn/")
         .send()
-        .map_err(|e| e.to_string())?
-        .text()
         .map_err(|e| e.to_string())?;
+    let status_code = resp.status().as_u16();
+    let body = resp.text().map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_str(&body)
         .map_err(|e| format!("搜索响应非 JSON: {}", e))?;
-    // 错误形态：{"error_code":...,"error_message":...}
+    // 错误形态：{"error_code":...,"error_message":...} -> 可读中文映射
     if let Some(ec) = v.get("error_code").and_then(|x| x.as_str()) {
         let em = v.get("error_message").and_then(|x| x.as_str()).unwrap_or("");
-        return Err(format!("搜索失败 [{}]: {}", ec, em));
+        return Err(format!("搜索失败: {}", readable_error(status_code, ec, em)));
     }
     let items_json = v["items"].as_array().cloned().unwrap_or_default();
     let items: Vec<SearchItem> = items_json.iter().map(search_item_from_json).collect();
@@ -445,6 +445,102 @@ pub fn fetch_replies_data(client: &reqwest::blocking::Client, id: &str, page: u3
     Ok(FetchedReplies { items, total, incoming_images })
 }
 
+/// 编程猫平台错误码 -> 可读中文说明。
+///
+/// 服务端错误形态：`{"error_code":"X@Y","error_message":"..."}`。error_message
+/// 有时是中文但夹带内部术语，有时缺失；本表把已知错误码翻译成人话，并附
+/// 解决建议。未知错误码回退到原始 error_code + error_message。
+///
+/// 覆盖来源：2026-12-13 实测探测（Operation-Forbidden@Forum 等）+ shequ 前端
+/// JS 逆向中出现的常见码。
+pub fn readable_error(status: u16, error_code: &str, error_message: &str) -> String {
+    // 1) 已知错误码：人话 + 建议
+    let known: Option<(&str, &str)> = match error_code {
+        // 账号/权限门槛（发帖/评论常见）
+        "Operation-Forbidden@Forum" => Some((
+            "账号权限不足，无法在该板块操作",
+            "编程猫论坛要求：注册满 7 天以上 且 创作过作品 才能发帖/评论。满足条件后可重试。",
+        )),
+        "Operation-Forbidden@Common" => Some((
+            "操作被平台禁止",
+            "账号可能被限制某些操作（如禁言）。请到编程猫社区查看账号状态或联系官方。",
+        )),
+        // 认证/登录
+        "User-Not-Authentication@User-Authorization" | "User-Not-Authentication@Common" => Some((
+            "未登录或登录已失效",
+            "请先运行 bcm-viewer-cli --login 重新登录（cookie 可能已过期）。",
+        )),
+        "User-Not-Login@Common" => Some((
+            "未登录",
+            "请先运行 bcm-viewer-cli --login 登录。",
+        )),
+        // 参数/内容校验
+        "Param-Invalid@Common" => Some((
+            "请求参数无效",
+            "提交的内容或参数不符合服务端校验（如评论为空、关键词越界、limit 超出 5..30）。请检查后重试。",
+        )),
+        "Content-Invalid@Common" | "Content-Forbidden@Common" => Some((
+            "内容不合规",
+            "回复内容可能含敏感词/违规内容被拦截。请修改后重试。",
+        )),
+        // 资源不存在
+        "Path-Not-Found@Common" | "Post-Not-Found@Forum" | "Resource-Not-Found@Common" => Some((
+            "资源不存在",
+            "帖子/接口不存在（帖子 ID 错误或已被删除）。请确认帖子 ID。",
+        )),
+        // 频率限制
+        "Too-Many-Requests@Common" | "Rate-Limit@Common" => Some((
+            "请求过于频繁",
+            "触发服务端限流。请稍等几秒再重试。",
+        )),
+        // 服务端内部错误
+        "Internal-Error@Common" | "Service-Unavailable@Common" => Some((
+            "编程猫服务端异常",
+            "上游服务暂时不可用，请稍后重试。",
+        )),
+        _ => None,
+    };
+    let mut out = String::new();
+    out.push_str(&format!("HTTP {}", status));
+    match known {
+        Some((title, advice)) => {
+            out.push_str(&format!(" | {}。{}", title, advice));
+            // 原始 error_message 非空且与标题不同则附注，便于排查
+            let em = error_message.trim();
+            if !em.is_empty() && !em.contains(title) {
+                out.push_str(&format!("（服务端: {}）", em.chars().take(80).collect::<String>()));
+            }
+        }
+        None => {
+            // 未知错误码：回退原始信息（过滤 ESC 防注入由调用方保证）
+            let ec = error_code.trim();
+            let em = error_message.trim();
+            if ec.is_empty() && em.is_empty() {
+                out.push_str(" | 未知错误（无错误详情）");
+            } else if ec.is_empty() {
+                out.push_str(&format!(" | {}", em.chars().take(100).collect::<String>()));
+            } else if em.is_empty() {
+                out.push_str(&format!(" | 错误码: {}", ec));
+            } else {
+                out.push_str(&format!(" | {}（{}）", em.chars().take(80).collect::<String>(), ec));
+            }
+            out.push_str(" | 未收录的错误码，可反馈补充映射表");
+        }
+    }
+    out
+}
+
+/// 从响应体解析 (error_code, error_message)；非 JSON 或无字段时返回空串。
+fn parse_error_fields(body: &str) -> (String, String) {
+    serde_json::from_str::<Value>(body).ok()
+        .map(|v| {
+            let ec = v.get("error_code").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let em = v.get("error_message").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            (ec, em)
+        })
+        .unwrap_or_default()
+}
+
 /// 发表回复（评论）到帖子。**需要登录 cookie**（调用方 client 须带 Cookie 头）。
 ///
 /// endpoint（2026-12-13 经 shequ 前端 JS 逆向确认）：
@@ -474,19 +570,14 @@ pub fn post_reply(client: &reqwest::blocking::Client, post_id: &str, content: &s
     if status == 201 || status.is_success() {
         return Ok(());
     }
-    // 错误形态：{"error_code":...,"error_message":...} 或纯文本
+    // 错误形态：{"error_code":...,"error_message":...} 或纯文本 -> 可读中文映射
     let body = resp.text().unwrap_or_default();
-    let detail = serde_json::from_str::<Value>(&body).ok()
-        .and_then(|v| {
-            let ec = v.get("error_code").and_then(|x| x.as_str()).unwrap_or("");
-            let em = v.get("error_message").and_then(|x| x.as_str()).unwrap_or("");
-            if ec.is_empty() && em.is_empty() { None } else { Some(format!("{}: {}", ec, em)) }
-        })
-        .unwrap_or_else(|| body.chars().take(120).collect());
+    let (ec, em) = parse_error_fields(&body);
+    let readable = readable_error(status.as_u16(), &ec, &em);
     if status == 401 || status == 403 {
-        return Err(format!("未登录或无权限发表回复（HTTP {}）。请先 bcm-viewer-cli --login。{}", status, detail));
+        return Err(format!("{}。提示：bcm-viewer-cli --login 可重新登录。", readable));
     }
-    Err(format!("发表回复失败（HTTP {}）: {}", status, detail))
+    Err(format!("发表回复失败: {}", readable))
 }
 
 #[cfg(test)]
@@ -603,5 +694,45 @@ mod tests {
         let client = reqwest::blocking::Client::new();
         assert!(post_reply(&client, "123", "").is_err());
         assert!(post_reply(&client, "123", "   \n ").is_err());
+    }
+
+    #[test]
+    fn readable_error_known_codes() {
+        // 实测探测到的权限门槛错误 -> 人话 + 建议
+        let msg = readable_error(403, "Operation-Forbidden@Forum", "注册满7天以上并且创作过作品才能进行发帖");
+        assert!(msg.contains("HTTP 403"), "{}", msg);
+        assert!(msg.contains("账号权限不足"), "{}", msg);
+        assert!(msg.contains("注册满 7 天"), "{}", msg);
+        // 未登录错误
+        let msg2 = readable_error(401, "User-Not-Authentication@User-Authorization", "用户未登录");
+        assert!(msg2.contains("未登录或登录已失效"), "{}", msg2);
+        assert!(msg2.contains("--login"), "{}", msg2);
+        // 参数无效
+        let msg3 = readable_error(400, "Param-Invalid@Common", "请求参数验证失败");
+        assert!(msg3.contains("请求参数无效"), "{}", msg3);
+    }
+
+    #[test]
+    fn readable_error_unknown_code_falls_back() {
+        // 未知错误码：回退原始信息 + 提示反馈
+        let msg = readable_error(500, "Weird-Error@Unknown", "some internal detail");
+        assert!(msg.contains("HTTP 500"), "{}", msg);
+        assert!(msg.contains("Weird-Error@Unknown"), "{}", msg);
+        assert!(msg.contains("some internal detail"), "{}", msg);
+        assert!(msg.contains("未收录"), "{}", msg);
+        // 完全空错误
+        let msg2 = readable_error(502, "", "");
+        assert!(msg2.contains("未知错误"), "{}", msg2);
+    }
+
+    #[test]
+    fn parse_error_fields_extracts_json() {
+        let body = r#"{"error_code":"Operation-Forbidden@Forum","error_message":"注册满7天"}"#;
+        let (ec, em) = parse_error_fields(body);
+        assert_eq!(ec, "Operation-Forbidden@Forum");
+        assert_eq!(em, "注册满7天");
+        // 非 JSON -> 空串
+        let (ec2, em2) = parse_error_fields("not json");
+        assert!(ec2.is_empty() && em2.is_empty());
     }
 }

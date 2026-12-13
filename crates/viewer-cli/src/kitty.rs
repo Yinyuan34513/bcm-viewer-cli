@@ -21,10 +21,61 @@ pub const DIACRITICS: &[char] = &[
 ];
 
 pub fn enable_keyboard_protocol() {
+    // 用 crossterm 的 PushKeyboardEnhancementFlags 开启 kitty 键盘协议。
+    // REPORT_ALL_KEYS_AS_ESCAPE_CODES（flag 8）让 kitty 把**所有**按键（含纯文本
+    // 字符）以 CSI-u 序列报告——这是 IME 兼容的关键：fcitx/ibus 组合中文时发送
+    // 的是 CSI-u 文本编码序列，缺此 flag 时 crossterm 无法解析，中文输入丢失。
+    use crossterm::event::{
+        PushKeyboardEnhancementFlags, KeyboardEnhancementFlags,
+    };
     let mut out = io::stdout();
-    let _ = out.write_all(b"\x1b[>1u");
-    let _ = out.write_all(b"\x1b[>4u");
+    let _ = crossterm::execute!(
+        io::stdout(),
+        PushKeyboardEnhancementFlags(
+            KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+                | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+        )
+    );
+    // **flag 16（REPORT_ASSOCIATED_TEXT）直接发给 kitty**：crossterm 0.28 的
+    // KeyboardEnhancementFlags 未实现 flag 16（源码里被注释掉），且其 CSI-u
+    // 解析器丢弃 text-as-codepoints 字段。开启 flag 16 后 kitty 会在按键事件里
+    // 附带 `;<text-codepoints>` 字段，由 take_csi_u_text() 自解析（IME 中文文本
+    // 的主要来源）。flag 8 已保证普通字符走 KeyCode::Char，二者互补。
+    let _ = out.write_all(b"\x1b[>16u");
     let _ = out.flush();
+}
+
+/// 解析 kitty flag 16 的 IME 文本 CSI-u 序列（字节版，供单测复用）：
+///   `ESC [ <codepoint>:<alt> ; <modifiers> ; <text-codepoints...> u`
+/// 其中第三段（text-as-codepoints）是 IME 组合/确认的文本码位列表（空格分隔）。
+/// crossterm 0.28 不解析该字段。仅匹配"带第三段且为可打印文本码位"的序列；
+/// 普通按键（无第三段）返回 None。
+#[cfg(test)]
+pub fn take_csi_u_text_bytes(buf: &[u8]) -> Option<String> {
+    // 形态：ESC [ ... u，且含两个 ';'（keycode:alt ; modifiers ; text）
+    if buf.len() < 5 || buf[0] != 0x1b || buf[1] != b'[' || buf[buf.len() - 1] != b'u' {
+        return None;
+    }
+    let inner = &buf[2..buf.len() - 1];
+    let mut parts = inner.split(|b| *b == b';');
+    let _keycode = parts.next()?;
+    let _modifiers = parts.next()?;
+    let text_field = parts.next()?;
+    // 还有更多段 => 不是标准 text 序列，放弃
+    if parts.next().is_some() { return None; }
+    // text 字段：空格分隔的码位列表（每段一个 u32 码位）
+    let mut text = String::new();
+    for cp in text_field.split(|b| *b == b' ') {
+        if cp.is_empty() { continue; }
+        let Ok(s) = std::str::from_utf8(cp) else { return None };
+        let Ok(code) = s.parse::<u32>() else { return None };
+        let Some(c) = char::from_u32(code) else { return None };
+        // 只接受可打印文本（排除控制字符），避免误吞特殊键序列
+        if !c.is_control() { text.push(c); }
+    }
+    if text.is_empty() { None } else { Some(text) }
 }
 
 pub fn disable_keyboard_protocol() {
@@ -157,3 +208,38 @@ pub fn detect_kitty() -> (bool, String) {
     (false, format!("no Kitty signal (no KITTY_WINDOW_ID; TERM={})", term))
 }
 
+
+#[cfg(test)]
+mod csi_u_text_tests {
+    use super::*;
+
+    #[test]
+    fn parses_ime_text_codepoints() {
+        // 你=U+4F60=20320, 好=U+597D=22909（十进制码位，空格分隔）
+        let seq = b"\x1b[97;1;20320 22909u";
+        let text = take_csi_u_text_bytes(seq).unwrap();
+        assert_eq!(text, "你好");
+    }
+
+    #[test]
+    fn plain_key_without_text_field_returns_none() {
+        // 普通按键（无第三段 text 字段）不匹配
+        let seq = b"\x1b[97;1u";
+        assert!(take_csi_u_text_bytes(seq).is_none());
+    }
+
+    #[test]
+    fn non_printable_codepoints_rejected() {
+        // 控制字符码位（如 0x01）被拒绝 => 空文本 => None
+        let seq = b"\x1b[97;1;1u";
+        assert!(take_csi_u_text_bytes(seq).is_none());
+    }
+
+    #[test]
+    fn malformed_sequences_return_none() {
+        assert!(take_csi_u_text_bytes(b"").is_none());
+        assert!(take_csi_u_text_bytes(b"\x1b[97u").is_none()); // 缺分号段
+        assert!(take_csi_u_text_bytes(b"\x1b[97;1;20320;9u").is_none()); // 多段
+        assert!(take_csi_u_text_bytes(b"\x1b[97;1;abc u").is_none()); // 非数字码位
+    }
+}
