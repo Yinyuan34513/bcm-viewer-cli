@@ -18,3 +18,12 @@ pulldown-cmark = "0.13.6"
 unicode-width = "0.2"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 linkify = "0.12.0"
+# auth manager: SQLite cookie 库 + AES-256-GCM 加密 + 系统密钥环（参考 ~/gc）
+rusqlite = { version = "0.32", features = ["bundled"] }
+aes-gcm = "0.10"
+keyring = "3"
+rand = "0.8"
+hex = "0.4"
+dirs = "5"
+# portable-pty: 经伪终端拉起 node.js 登录脚本（参考 ~/gc web_login）
+portable-pty = "0.9"

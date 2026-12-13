@@ -345,6 +345,91 @@ fn reply_from_json(it: Value) -> Reply {
     }
 }
 
+/// 搜索结果里的单条帖子（轻量摘要，不含正文全文）。
+#[derive(Debug, Clone)]
+pub struct SearchItem {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub board: String,
+    pub created: i64,
+    pub views: i64,
+    pub replies_count: i64,
+}
+
+/// 一页搜索结果。
+#[derive(Debug, Clone, Default)]
+pub struct SearchResults {
+    pub items: Vec<SearchItem>,
+    pub total: i64,
+    pub page: u32,
+}
+
+/// 全站帖子搜索（编程猫社区 Web Search API）。
+///
+/// endpoint（2026-12-13 经 Playwright 从 shequ 前端 JS 逆向并实测验证）：
+///   GET https://api.codemao.cn/web/forums/posts/search?title=<kw>&limit=<5..30>&page=<n>
+/// - `title` 为标题关键词（服务端按标题匹配）；不带 `board_id` 即全站搜索。
+/// - `limit` 服务端校验必须在 5..=30，越界返回 400 Param-Invalid。
+/// - 响应：`{"items":[{id,title,user{nickname},board_name,created_at,n_views,n_replies,...}],
+///   "total":N,"offset":0,"limit":L,"counted":true}`。
+/// - 需要登录 cookie 才稳定返回 200（匿名偶发 401/限流）。
+pub fn fetch_search(client: &reqwest::blocking::Client, keyword: &str, page: u32) -> Result<SearchResults, String> {
+    let kw = keyword.trim();
+    if kw.is_empty() { return Err("搜索关键词为空".to_string()); }
+    // limit 夹到服务端合法区间 5..=30
+    let limit: u32 = 10;
+    let url = format!(
+        "{}/web/forums/posts/search?title={}&limit={}&page={}",
+        API_BASE,
+        urlencoding(kw),
+        limit,
+        page.max(1),
+    );
+    let body = client.get(&url)
+        .header("Accept", "application/json")
+        .header("Referer", "https://shequ.codemao.cn/")
+        .send()
+        .map_err(|e| e.to_string())?
+        .text()
+        .map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(&body)
+        .map_err(|e| format!("搜索响应非 JSON: {}", e))?;
+    // 错误形态：{"error_code":...,"error_message":...}
+    if let Some(ec) = v.get("error_code").and_then(|x| x.as_str()) {
+        let em = v.get("error_message").and_then(|x| x.as_str()).unwrap_or("");
+        return Err(format!("搜索失败 [{}]: {}", ec, em));
+    }
+    let items_json = v["items"].as_array().cloned().unwrap_or_default();
+    let items: Vec<SearchItem> = items_json.iter().map(search_item_from_json).collect();
+    let total = v["total"].as_i64().unwrap_or(items.len() as i64);
+    Ok(SearchResults { items, total, page: page.max(1) })
+}
+
+fn search_item_from_json(it: &Value) -> SearchItem {
+    SearchItem {
+        id: it["id"].as_str().unwrap_or("").to_string(),
+        title: strip_escape_sequences(it["title"].as_str().unwrap_or("(无标题)")),
+        author: strip_escape_sequences(it["user"]["nickname"].as_str().unwrap_or("未知")),
+        board: it["board_name"].as_str().unwrap_or("").to_string(),
+        created: it["created_at"].as_i64().unwrap_or(0),
+        views: it["n_views"].as_i64().unwrap_or(0),
+        replies_count: it["n_replies"].as_i64().unwrap_or(0),
+    }
+}
+
+/// 极简百分号编码（搜索关键词只含安全字符时原样；其余编码）。
+fn urlencoding(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
 /// 获取一页回复。
 pub fn fetch_replies_data(client: &reqwest::blocking::Client, id: &str, page: u32) -> Result<FetchedReplies, String> {
     let v = fetch_replies(client, id, page)?;
@@ -358,6 +443,50 @@ pub fn fetch_replies_data(client: &reqwest::blocking::Client, id: &str, page: u3
     }
     let total = v["total"].as_i64().unwrap_or(0);
     Ok(FetchedReplies { items, total, incoming_images })
+}
+
+/// 发表回复（评论）到帖子。**需要登录 cookie**（调用方 client 须带 Cookie 头）。
+///
+/// endpoint（2026-12-13 经 shequ 前端 JS 逆向确认）：
+///   POST https://api.codemao.cn/web/forums/posts/{id}/replies
+///   Content-Type: application/json
+///   body: {"content": "<回复文本>"}
+///   成功返回 201；未登录/无权限返回 401/403。
+///
+/// `client` 必须已注入登录 Cookie（见 viewer-cli auth manager），否则服务端
+/// 会拒绝。返回 Err 时字符串可直接展示给用户（已含状态码与错误信息）。
+pub fn post_reply(client: &reqwest::blocking::Client, post_id: &str, content: &str) -> Result<(), String> {
+    let text = content.trim();
+    if text.is_empty() {
+        return Err("回复内容为空".to_string());
+    }
+    // 防注入：剥掉 ESC 序列（与 fetch 路径的过滤策略一致）
+    let safe = strip_escape_sequences(text);
+    let url = format!("{}/web/forums/posts/{}/replies", API_BASE, post_id);
+    let resp = client
+        .post(&url)
+        .header("Accept", "application/json")
+        .header("Referer", "https://shequ.codemao.cn/")
+        .json(&serde_json::json!({ "content": safe }))
+        .send()
+        .map_err(|e| format!("回复请求失败: {}", e))?;
+    let status = resp.status();
+    if status == 201 || status.is_success() {
+        return Ok(());
+    }
+    // 错误形态：{"error_code":...,"error_message":...} 或纯文本
+    let body = resp.text().unwrap_or_default();
+    let detail = serde_json::from_str::<Value>(&body).ok()
+        .and_then(|v| {
+            let ec = v.get("error_code").and_then(|x| x.as_str()).unwrap_or("");
+            let em = v.get("error_message").and_then(|x| x.as_str()).unwrap_or("");
+            if ec.is_empty() && em.is_empty() { None } else { Some(format!("{}: {}", ec, em)) }
+        })
+        .unwrap_or_else(|| body.chars().take(120).collect());
+    if status == 401 || status == 403 {
+        return Err(format!("未登录或无权限发表回复（HTTP {}）。请先 bcm-viewer-cli --login。{}", status, detail));
+    }
+    Err(format!("发表回复失败（HTTP {}）: {}", status, detail))
 }
 
 #[cfg(test)]
@@ -435,5 +564,44 @@ mod tests {
         assert_eq!(parse_json_or_base64(&format!("base64(replay),{}", encoded)).unwrap()["total"], 0);
         assert_eq!(parse_json_or_base64(&format!("base64(reply),{}", encoded)).unwrap()["total"], 0);
         assert_eq!(parse_json_or_base64(json).unwrap()["total"], 0);
+    }
+
+    /// 真实网络集成测试（默认 ignore，`cargo test -- --ignored` 跑）。
+    /// 验证 fetch_search 对编程猫社区搜索 API 的真实响应解析。
+    #[test]
+    #[ignore]
+    fn fetch_search_live_returns_items() {
+        let client = reqwest::blocking::Client::new();
+        let r = fetch_search(&client, "deepseek", 1);
+        assert!(r.is_ok(), "fetch_search failed: {:?}", r.err());
+        let results = r.unwrap();
+        assert!(!results.items.is_empty(), "no search items returned");
+        // 每条结果应有 id 与 title
+        for item in &results.items {
+            assert!(!item.id.is_empty(), "empty id in {:?}", item);
+            assert!(!item.title.is_empty(), "empty title in {:?}", item);
+        }
+        println!("search total={} items={}", results.total, results.items.len());
+    }
+
+    #[test]
+    fn fetch_search_empty_keyword_errors() {
+        let client = reqwest::blocking::Client::new();
+        assert!(fetch_search(&client, "   ", 1).is_err());
+    }
+
+    #[test]
+    fn urlencoding_percent_encodes_unsafe() {
+        assert_eq!(urlencoding("abc-123_."), "abc-123_.");
+        assert_eq!(urlencoding("你好"), "%E4%BD%A0%E5%A5%BD");
+        assert_eq!(urlencoding("a b"), "a%20b");
+    }
+
+    #[test]
+    fn post_reply_empty_content_errors() {
+        // 空/纯空白内容在本地即拒绝，不发请求
+        let client = reqwest::blocking::Client::new();
+        assert!(post_reply(&client, "123", "").is_err());
+        assert!(post_reply(&client, "123", "   \n ").is_err());
     }
 }

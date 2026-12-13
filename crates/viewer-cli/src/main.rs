@@ -1,5 +1,7 @@
 mod kitty;
 mod markdown;
+mod auth;
+mod web_login;
 
 use crossterm::event::{
     self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
@@ -24,8 +26,8 @@ use std::collections::HashMap;
 //   bcapi    —— 帖子/回复/图片/base64/ESC 过滤（原 main.rs 内联实现）
 //   crossopen —— 跨平台 open_url / 剪贴板（Windows 32 API / FreeDesktop / BSD / macOS）
 use bcapi::{
-    Post, Reply, FetchedImage, FetchedReplies,
-    fetch_article, fetch_replies_data, fetch_and_convert_images,
+    Post, Reply, FetchedImage, FetchedReplies, SearchResults,
+    fetch_article, fetch_replies_data, fetch_and_convert_images, fetch_search, post_reply,
     strip_escape_sequences,
 };
 #[cfg(test)]
@@ -52,6 +54,8 @@ enum WorkerMessage {
     Post(Result<Post, String>),
     Replies(Result<FetchedReplies, String>),
     Images(Vec<FetchedImage>),
+    Search(Result<SearchResults, String>),
+    ReplyPost(Result<(), String>),
 }
 
 struct App {
@@ -92,6 +96,30 @@ struct App {
     lightbox: Option<u32>,
     /// 灯箱在屏幕上的实际占用区域（含标题/按钮），用于限制遮罩与点击判定
     lightbox_rect: Option<Rect>,
+    /// 搜索模式：/ 进入，输入查询词复用 input 栏，Enter 确认
+    searching: bool,
+    /// 当前搜索词（空 = 无搜索）
+    search_query: String,
+    /// 全站帖子搜索结果（/ 搜 posts；Enter 确认查询后填充）
+    search_results: Option<SearchResults>,
+    /// 结果列表高亮序号（j/k 或 ↓/↑ 移动，Enter 打开）
+    search_sel: usize,
+    /// 是否正在搜索加载
+    search_loading: bool,
+    /// 当前高亮的匹配序号（从 1 开始；0 = 未定位）
+    search_match_idx: usize,
+    /// 匹配总数（渲染时统计，状态栏显示 "n/m"）
+    search_match_total: usize,
+    /// 当前焦点窗格内各匹配的逻辑行号（渲染时记录，供 n/N 跳转定位）
+    search_match_lines: Option<Vec<usize>>,
+    /// 评论输入模式：a 进入，专用评论输入区（右侧评论栏底部）输入，Enter 发送（需登录）
+    commenting: bool,
+    /// 专用评论输入区文本（与顶部 input 栏分离）
+    comment_input: String,
+    /// 评论输入区在屏幕上的矩形（供鼠标点击聚焦/光标定位）
+    comment_input_rect: Rect,
+    /// 是否正在发表回复（worker 线程）
+    replying: bool,
     client: reqwest::blocking::Client,
     replies_loading: bool,
     marquee_tick: usize,
@@ -110,6 +138,11 @@ impl App {
             article_rect: Rect::new(0, 0, 0, 0), comments_rect: Rect::new(0, 0, 0, 0),
             article_max_scroll: 0, comment_max_scroll: 0, image_mode: true, images: HashMap::new(),
             image_data: HashMap::new(), click_regions: Vec::new(), link_regions: Vec::new(), lightbox: None, lightbox_rect: None,
+            searching: false, search_query: String::new(), search_match_idx: 0, search_match_total: 0,
+            search_match_lines: None,
+            search_results: None, search_sel: 0, search_loading: false,
+            commenting: false, comment_input: String::new(), comment_input_rect: Rect::new(0, 0, 0, 0),
+            replying: false,
             selection: None, selection_pane: None, select_alt: false, screen_text: Vec::new(), notice: None,
             client: reqwest::blocking::Client::new(),
             replies_loading: false,
@@ -131,6 +164,11 @@ impl App {
     }
 
     fn load(&mut self) {
+        // 有搜索结果时 Enter = 打开高亮的帖子；否则按输入框的 ID/链接读取
+        if self.search_results.as_ref().map(|r| !r.items.is_empty()).unwrap_or(false) {
+            self.open_search_result();
+            return;
+        }
         let id = match Self::extract_id(&self.input) {
             Some(x) => x,
             None => { self.status = "无法识别帖子 ID".into(); return; }
@@ -145,6 +183,53 @@ impl App {
             if Self::cancelled(&cancel) { return; }
             let _ = tx.send(WorkerMessage::Post(result));
         });
+    }
+
+    /// 发起全站帖子搜索（worker 线程，结果经 WorkerMessage::Search 回主线程）。
+    fn run_search(&mut self, keyword: &str) {
+        let kw = keyword.trim().to_string();
+        if kw.is_empty() { return; }
+        self.search_query = kw.clone();
+        self.search_loading = true;
+        self.search_sel = 0;
+        self.status = format!("搜索帖子 \"{}\" ...", kw);
+        let client = self.client.clone();
+        let tx = self.worker_tx.clone();
+        let cancel = self.cancel_token.clone();
+        std::thread::spawn(move || {
+            if Self::cancelled(&cancel) { return; }
+            let result = fetch_search(&client, &kw, 1);
+            if Self::cancelled(&cancel) { return; }
+            let _ = tx.send(WorkerMessage::Search(result));
+        });
+    }
+
+    /// 打开当前高亮的搜索结果帖子（把 ID 填入输入框并读取）。
+    fn open_search_result(&mut self) {
+        let Some(results) = &self.search_results else { return };
+        let Some(item) = results.items.get(self.search_sel) else { return };
+        let id = item.id.clone();
+        self.input = id.clone();
+        self.search_results = None; // 打开后收起结果列表
+        self.status = format!("打开搜索结果 {} ...", id);
+        let client = self.client.clone();
+        let tx = self.worker_tx.clone();
+        let cancel = self.cancel_token.clone();
+        std::thread::spawn(move || {
+            if Self::cancelled(&cancel) { return; }
+            let result = fetch_article(&client, &id);
+            if Self::cancelled(&cancel) { return; }
+            let _ = tx.send(WorkerMessage::Post(result));
+        });
+    }
+
+    /// 结果列表内移动高亮（delta = ±1，循环）。
+    fn move_search_sel(&mut self, delta: isize) {
+        let Some(results) = &self.search_results else { return };
+        if results.items.is_empty() { return; }
+        let n = results.items.len() as isize;
+        let cur = self.search_sel as isize;
+        self.search_sel = (cur + delta).rem_euclid(n) as usize;
     }
 
     fn abort_loading(&mut self) {
@@ -506,6 +591,29 @@ impl App {
                     self.status = format!("回复读取失败: {}", strip_escape_sequences(&e));
                 }
                 WorkerMessage::Images(fetched) => { let _ = self.apply_images(fetched); }
+                WorkerMessage::Search(Ok(results)) => {
+                    self.search_loading = false;
+                    let n = results.items.len();
+                    let total = results.total;
+                    self.search_sel = 0;
+                    self.status = format!("搜索 \"{}\"：{} 条结果（共 {}），j/k 选择，Enter 打开，Esc 清除",
+                        self.search_query, n, total);
+                    self.search_results = Some(results);
+                }
+                WorkerMessage::Search(Err(e)) => {
+                    self.search_loading = false;
+                    self.status = format!("搜索失败: {}", strip_escape_sequences(&e));
+                }
+                WorkerMessage::ReplyPost(Ok(())) => {
+                    self.replying = false;
+                    self.status = "✓ 评论已发表".into();
+                    self.show_notice("✓ 评论已发表", Color::Green, 20);
+                }
+                WorkerMessage::ReplyPost(Err(e)) => {
+                    self.replying = false;
+                    self.status = format!("评论失败: {}", strip_escape_sequences(&e));
+                    self.show_notice("评论失败", Color::Red, 20);
+                }
             }
         }
     }
@@ -587,6 +695,127 @@ impl App {
 
     fn scroll_to_start(&mut self) {
         match self.focused_pane { Pane::Article => self.scroll = 0, Pane::Comments => self.comment_scroll = 0 }
+    }
+
+    /// 进入搜索模式：查询词预填当前 input（便于改词），光标语义由渲染层处理。
+    fn start_search(&mut self) {
+        if self.lightbox.is_some() { return; }
+        self.searching = true;
+        self.input = self.search_query.clone();
+        self.status = "搜索：输入关键词，Enter 确认，Esc 取消（n/N 跳转匹配）".into();
+    }
+
+    /// 进入评论输入模式：a 触发，专用评论输入区（右侧评论栏底部）输入，Enter 发送。
+    /// 需要已加载帖子。未登录时发送会被拒（提示先 --login）。
+    fn start_comment(&mut self) {
+        if self.lightbox.is_some() || self.post.is_none() { return; }
+        self.commenting = true;
+        self.comment_input.clear();
+        self.status = "评论：在底部输入区输入，Enter 发送，Esc 取消（需登录；未登录请先 --login）".into();
+    }
+
+    /// 退出评论输入模式（Esc / 发送后），不发送。
+    fn stop_comment(&mut self) {
+        self.commenting = false;
+        self.comment_input.clear();
+        self.status = "已取消评论".into();
+    }
+
+    /// 发送评论：把专用评论输入区文本作为回复发到当前帖子。worker 线程执行，
+    /// 结果经 WorkerMessage::ReplyPost 回主线程。需登录（client 带 cookie）。
+    fn send_comment(&mut self) {
+        let content = self.comment_input.trim().to_string();
+        self.commenting = false;
+        self.comment_input.clear();
+        if content.is_empty() {
+            self.status = "评论内容为空，未发送".into();
+            return;
+        }
+        let Some(post) = &self.post else {
+            self.status = "未加载帖子，无法评论".into();
+            return;
+        };
+        if self.replying {
+            self.status = "已有评论在发送中，请稍候".into();
+            return;
+        }
+        // 登录检查：cookie 为空时提示先登录（post_reply 服务端也会拒，这里先行提示）
+        let (cookie_count, _) = auth::cookie_status();
+        if cookie_count == 0 {
+            self.status = "未登录：请先运行 bcm-viewer-cli --login 后再评论".into();
+            self.show_notice("未登录，无法评论", Color::Red, 25);
+            return;
+        }
+        let post_id = post.id.clone();
+        self.replying = true;
+        self.status = format!("正在发表评论到 {} ...", post_id);
+        let client = self.client.clone();
+        let tx = self.worker_tx.clone();
+        let cancel = self.cancel_token.clone();
+        std::thread::spawn(move || {
+            if Self::cancelled(&cancel) { return; }
+            let result = post_reply(&client, &post_id, &content);
+            if Self::cancelled(&cancel) { return; }
+            let _ = tx.send(WorkerMessage::ReplyPost(result));
+        });
+    }
+
+    /// 确认搜索：退出搜索模式并发起全站帖子搜索（worker 线程）。
+    /// 搜索结果列表显示在正文窗格，j/k 或 ↓/↑ 移动高亮，Enter 打开。
+    fn confirm_search(&mut self) {
+        let q = self.input.trim().to_string();
+        self.searching = false;
+        if q.is_empty() {
+            self.clear_search();
+            return;
+        }
+        self.run_search(&q);
+    }
+
+    /// 清除搜索状态与高亮（含全站搜索结果列表）。
+    fn clear_search(&mut self) {
+        self.searching = false;
+        self.search_query.clear();
+        self.search_match_idx = 0;
+        self.search_match_total = 0;
+        self.search_results = None;
+        self.search_sel = 0;
+        self.status = "已清除搜索".into();
+    }
+
+    /// 在匹配序号间循环跳转（delta = +1 / -1），返回是否还有匹配。
+    fn cycle_search_match(&mut self, delta: isize) {
+        if self.search_query.is_empty() || self.search_match_total == 0 { return; }
+        let n = self.search_match_total as isize;
+        let cur = if self.search_match_idx == 0 { 1 } else { self.search_match_idx as isize };
+        let next = (cur - 1 + delta).rem_euclid(n) + 1;
+        self.search_match_idx = next as usize;
+        self.scroll_to_search_match();
+        self.status = format!("匹配 {}/{}", self.search_match_idx, self.search_match_total);
+    }
+
+    /// 把焦点窗格滚动到第 search_match_idx 个匹配所在行。
+    /// 匹配行索引由渲染层记录在 search_match_lines（正文/评论各自的逻辑行号）。
+    fn scroll_to_search_match(&mut self) {
+        if self.search_match_idx == 0 { return; }
+        let (lines, pane) = match &self.search_match_lines {
+            Some(v) => (v.clone(), self.focused_pane),
+            None => return,
+        };
+        let idx = self.search_match_idx.saturating_sub(1).min(lines.len().saturating_sub(1));
+        let line_no = lines[idx];
+        match pane {
+            Pane::Article => {
+                // 正文逻辑行号含标题/作者/分隔线 3 行偏移，滚动以 markdown 行为准
+                let target = line_no.saturating_sub(3);
+                self.scroll = target.saturating_sub(2); // 留 2 行上下文
+                self.scroll = self.scroll.min(self.article_max_scroll);
+            }
+            Pane::Comments => {
+                self.comment_scroll = line_no.saturating_sub(2);
+                self.comment_scroll = self.comment_scroll.min(self.comment_max_scroll);
+            }
+        }
     }
 
     fn scroll_to_end(&mut self) {
@@ -684,6 +913,10 @@ impl App {
         let mut link_regions: Vec<(u16, u16, u16, u16, String)> = Vec::new();
         // 渲染时的帧单元格文本快照（供复制选区时提取可见文本）
         let mut screen_text: Vec<Vec<String>> = Vec::new();
+        // 搜索：本帧匹配的 (逻辑行号) 列表，按焦点窗格记录，供 n/N 跳转
+        let mut article_match_lines: Vec<usize> = Vec::new();
+        let mut comment_match_lines: Vec<usize> = Vec::new();
+        let search_q: Option<String> = if self.search_query.is_empty() { None } else { Some(self.search_query.clone()) };
         terminal.draw(|f| {
             let size = f.area();
             let mut image_occurrences: HashMap<String, usize> = HashMap::new();
@@ -697,11 +930,14 @@ impl App {
                 ])
                 .split(size);
 
-            // 输入栏
+            // 输入栏（搜索/评论模式下标题变化）
+            let input_title = if self.searching { " 搜索 (Enter 确认 / Esc 取消) " }
+                else if self.commenting { " 评论 (Enter 发送 / Esc 取消，需登录) " }
+                else { " 帖子 ID / 链接 (Enter 读取) " };
             let input = Paragraph::new(self.input.as_str())
                 .style(Style::default().fg(Color::White))
-                .block(Block::default().borders(Borders::ALL).title(" 帖子 ID / 链接 (Enter 读取) ")
-                    .border_style(Style::default().fg(Color::Yellow)));
+                .block(Block::default().borders(Borders::ALL).title(input_title)
+                    .border_style(Style::default().fg(if self.searching { Color::Magenta } else if self.commenting { Color::Green } else { Color::Yellow })));
             f.render_widget(input, chunks[0]);
             f.set_cursor_position((chunks[0].x + 1 + self.input.chars().count() as u16, chunks[0].y + 1));
 
@@ -734,7 +970,42 @@ impl App {
                     }
                 };
             }
-            if let Some(p) = &self.post {
+            // 全站搜索结果列表（有结果时占据正文窗格；高亮行黄底）
+            if let Some(results) = &self.search_results {
+                if !results.items.is_empty() {
+                    put!(y, Line::from(vec![Span::styled(
+                        format!(" 搜索结果 \"{}\"（{} 条，j/k 选择，Enter 打开）", self.search_query, results.total),
+                        Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD))])); y += 1;
+                    put!(y, Line::from("─".repeat(inner.width as usize))); y += 1;
+                    let list_visible = inner.height.saturating_sub(2) as usize;
+                    // 高亮行滚动到可见区
+                    if self.search_sel >= list_visible {
+                        // 简单处理：只渲染前 list_visible 条（结果通常一页 10 条，够显示）
+                    }
+                    for (idx, item) in results.items.iter().enumerate().take(list_visible.min(results.items.len())) {
+                        if y >= inner.y + inner.height { break; }
+                        let sel = idx == self.search_sel;
+                        let marker = if sel { "▶ " } else { "  " };
+                        let style = if sel {
+                            Style::default().bg(Color::Yellow).fg(Color::Black).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                        };
+                        let title_w = (inner.width as usize).saturating_sub(24);
+                        let title: String = item.title.chars().take(title_w).collect();
+                        let line = Line::from(vec![
+                            Span::styled(format!("{}[{}] ", marker, item.id), style),
+                            Span::styled(title, style),
+                            Span::styled(format!(" — {} · 阅{} · 复{}", item.author, item.views, item.replies_count),
+                                if sel { Style::default().bg(Color::Yellow).fg(Color::Black) } else { Style::default().fg(Color::DarkGray) }),
+                        ]);
+                        f.render_widget(Paragraph::new(line), Rect::new(inner.x, y, inner.width, 1));
+                        y += 1;
+                    }
+                } else if self.search_loading {
+                    put!(y, Line::from("搜索中..."));
+                }
+            } else if let Some(p) = &self.post {
                 put!(y, Line::from(vec![Span::styled(&p.title,
                     Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))])); y += 1;
                 put!(y, Line::from(vec![Span::raw(&p.author),
@@ -752,6 +1023,13 @@ impl App {
                 self.scroll = article_scroll;
                 for (i, l) in markdown_lines.iter().enumerate() {
                     if i < article_scroll || i >= max || y >= inner.y + inner.height { continue; }
+                    // 搜索匹配检测：整行文本含查询词则记录逻辑行号
+                    if let Some(q) = &search_q {
+                        let line_text: String = l.spans.iter().map(|s| s.text.as_str()).collect();
+                        if line_text.to_lowercase().contains(&q.to_lowercase()) {
+                            article_match_lines.push(i);
+                        }
+                    }
                     let (rendered_lines, regions) = self.apply_kitty_lines(l);
                     // 记录点击区域（占位符列的屏幕坐标；center_image 覆盖完整 rows×cols 网格）
                     for (x0, x1, id, image_rows) in regions {
@@ -765,7 +1043,7 @@ impl App {
                     }
                     for rendered_line in &rendered_lines {
                         if y >= inner.y + inner.height { break; }
-                        render_md_line(f, Rect::new(inner.x, y, inner.width, 1), rendered_line, &mut link_regions);
+                        render_md_line(f, Rect::new(inner.x, y, inner.width, 1), rendered_line, &mut link_regions, search_q.as_deref());
                         y += 1;
                     }
                 }
@@ -773,13 +1051,20 @@ impl App {
                 put!(y, Line::from("尚未读取文章"));
             }
 
-            // 右侧：评论（完整 Markdown + Kitty 图片 + 独立滚动）
+            // 右侧：评论（完整 Markdown + Kitty 图片 + 独立滚动 + 底部评论输入区）
             let replies_area = main_chunks[1];
             let replies_block = Block::default().borders(Borders::ALL)
                 .title(format!(" 回复 ({}/{}) ", self.replies.len(), self.reply_total))
                 .border_style(Style::default().fg(if self.focused_pane == Pane::Comments { Color::Yellow } else { Color::DarkGray }));
             f.render_widget(replies_block.clone(), replies_area);
-            let replies_inner = replies_block.inner(replies_area);
+            let replies_outer_inner = replies_block.inner(replies_area);
+            // 评论输入区：评论模式下在底部占 3 行（边框+文本），否则 0 行
+            let comment_h: u16 = if self.commenting { 3 } else { 0 };
+            let comment_split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(1), Constraint::Length(comment_h)])
+                .split(replies_outer_inner);
+            let replies_inner = comment_split[0];
             self.comments_rect = replies_inner;
             let image_keys: Vec<String> = if self.image_mode { self.images.keys().cloned().collect() } else { Vec::new() };
             let output_lines = comment_output_lines(self, &self.replies, &image_keys, &mut image_occurrences);
@@ -790,7 +1075,14 @@ impl App {
 
             for (relative_y, out) in output_lines.iter().skip(comment_scroll).take(comment_visible).enumerate() {
                 let ry = replies_inner.y + relative_y as u16;
-                render_md_line(f, Rect::new(replies_inner.x, ry, replies_inner.width, 1), &out.line, &mut link_regions);
+                // 搜索匹配检测：整行文本含查询词则记录逻辑行号（评论输出行）
+                if let Some(q) = &search_q {
+                    let line_text: String = out.line.spans.iter().map(|s| s.text.as_str()).collect();
+                    if line_text.to_lowercase().contains(&q.to_lowercase()) {
+                        comment_match_lines.push(comment_scroll + relative_y);
+                    }
+                }
+                render_md_line(f, Rect::new(replies_inner.x, ry, replies_inner.width, 1), &out.line, &mut link_regions, search_q.as_deref());
                 for (x0, x1, id, image_rows) in &out.regions {
                     click_regions.push((
                         replies_inner.x + x0,
@@ -802,9 +1094,42 @@ impl App {
                 }
             }
             self.comment_max_scroll = comment_max_scroll;
+            // 专用评论输入区（评论模式下渲染；绿色边框 + 光标）
+            if self.commenting {
+                let ci_area = comment_split[1];
+                self.comment_input_rect = ci_area;
+                let ci_block = Block::default().borders(Borders::ALL)
+                    .title(" 写评论 (Enter 发送 / Esc 取消) ")
+                    .border_style(Style::default().fg(Color::Green));
+                f.render_widget(ci_block.clone(), ci_area);
+                let ci_inner = ci_block.inner(ci_area);
+                // 单行文本 + 光标（评论通常一行；超长时截断显示）
+                let max_w = ci_inner.width.saturating_sub(1) as usize;
+                let display: String = self.comment_input.chars().take(max_w).collect();
+                let para = Paragraph::new(display.as_str())
+                    .style(Style::default().fg(Color::White));
+                f.render_widget(para, ci_inner);
+                let cursor_x = ci_inner.x + 1 + self.comment_input.chars().count().min(max_w) as u16;
+                f.set_cursor_position((cursor_x.min(ci_area.right().saturating_sub(1)), ci_inner.y));
+            } else {
+                self.comment_input_rect = Rect::new(0, 0, 0, 0);
+            }
+            // 搜索匹配统计：按焦点窗格取对应匹配行集合
+            {
+                let lines = match self.focused_pane {
+                    Pane::Article => &article_match_lines,
+                    Pane::Comments => &comment_match_lines,
+                };
+                self.search_match_total = lines.len();
+                self.search_match_lines = if lines.is_empty() { None } else { Some(lines.clone()) };
+                // 当前匹配序号夹到有效范围
+                if self.search_match_idx > self.search_match_total {
+                    self.search_match_idx = if self.search_match_total > 0 { 1 } else { 0 };
+                }
+            }
             // 快捷键提示
             let help = Paragraph::new(
-                "Enter:读取  拖鼠标:框选  y:复制  ↓/↑:滚动  Tab:切换  End:加载  Ctrl+X:Abort  m:回复  g:图片  Esc:取消/退出"
+                "Enter:读取/打开/发送评论  /:搜全站帖子  a:写评论  j/k:选择  n/N:文内匹配  拖鼠标:框选  y:复制  ↓/↑:滚动  Tab:切换  Ctrl+X:Abort  m:回复  g:图片  Esc:取消/退出"
             ).style(Style::default().fg(Color::DarkGray));
             f.render_widget(help, chunks[3]);
 
@@ -877,9 +1202,12 @@ bcm-viewer-cli — 编程猫社区文章查看器（TUI + Kitty 图形/键盘协
 选项:
   -h, --help      显示本帮助并退出
   -V, --version   显示版本
+  --login         登录：经 PTY 拉起 node.js 登录脚本（浏览器人工登录，
+                  cookie AES-GCM 加密入库 SQLite；需 Node.js + Playwright）
 
 快捷键（运行后）:
-  Enter           读取输入框里的 ID/链接
+  Enter           读取输入框里的 ID/链接；评论模式下发送评论
+  a               写评论（进入评论输入模式，Enter 发送；需先 --login）
   ↑ / ↓           滚动正文
   m               加载更多回复
   鼠标点击图片     打开灯箱（Kitty 高 z-index 大图 + 暗色遮罩）
@@ -1053,7 +1381,7 @@ fn render_kitty_line(
     let mut rendered_count = 0u16;
     for rendered_line in &rendered_lines {
         let y = rect.y.saturating_add(rendered_count);
-        render_md_line(f, Rect::new(rect.x, y, rect.width, 1), rendered_line, link_regions);
+        render_md_line(f, Rect::new(rect.x, y, rect.width, 1), rendered_line, link_regions, None);
         rendered_count += 1;
     }
     rendered_count
@@ -1095,7 +1423,7 @@ fn apply_selection_highlight(f: &mut ratatui::Frame<'_>, sel: Option<(u16, u16, 
     }
 }
 
-fn render_md_line(f: &mut ratatui::Frame<'_>, rect: Rect, line: &markdown::MdLine, link_regions: &mut Vec<(u16, u16, u16, u16, String)>) {
+fn render_md_line(f: &mut ratatui::Frame<'_>, rect: Rect, line: &markdown::MdLine, link_regions: &mut Vec<(u16, u16, u16, u16, String)>, search: Option<&str>) {
     if rect.width == 0 || rect.height == 0 { return; }
     let max_x = rect.x.saturating_add(rect.width);
     let mut x = rect.x;
@@ -1113,10 +1441,60 @@ fn render_md_line(f: &mut ratatui::Frame<'_>, rect: Rect, line: &markdown::MdLin
                 run_area.x.saturating_add(run_area.width.saturating_sub(1)), run_area.y,
                 url.clone()));
         } else {
-            f.buffer_mut().set_stringn(x, rect.y, &span.text, remaining, span.style);
+            // 搜索高亮：把 span 切成"匹配段"与"普通段"交替写入，匹配段加黄底黑字
+            match search {
+                Some(q) if !q.is_empty() => {
+                    let mut sx = x;
+                    for (seg, is_match) in split_search_runs(&span.text, q) {
+                        if seg.is_empty() || sx >= max_x { continue; }
+                        let seg_w = display_width(&seg).min(max_x.saturating_sub(sx) as usize);
+                        if seg_w == 0 { continue; }
+                        let style = if is_match {
+                            Style::default().bg(Color::Yellow).fg(Color::Black).add_modifier(Modifier::BOLD)
+                        } else {
+                            span.style
+                        };
+                        f.buffer_mut().set_stringn(sx, rect.y, &seg, seg_w, style);
+                        sx = sx.saturating_add(seg_w as u16);
+                    }
+                }
+                _ => {
+                    f.buffer_mut().set_stringn(x, rect.y, &span.text, remaining, span.style);
+                }
+            }
         }
         x = x.saturating_add(width as u16);
     }
+}
+
+/// 把文本按搜索词（大小写不敏感）切成 (片段, 是否匹配) 交替序列。
+/// 无匹配时返回单个 (原文, false)。UTF-8 安全。
+fn split_search_runs(text: &str, query: &str) -> Vec<(String, bool)> {
+    let q_lower = query.to_lowercase();
+    let t_lower = text.to_lowercase();
+    if q_lower.is_empty() || !t_lower.contains(&q_lower) {
+        return vec![(text.to_string(), false)];
+    }
+    let mut out = Vec::new();
+    let mut rest = text;
+    loop {
+        let rest_lower = rest.to_lowercase();
+        match rest_lower.find(&q_lower) {
+            Some(pos) => {
+                if pos > 0 { out.push((rest[..pos].to_string(), false)); }
+                // 按 lower 串定位字节区间切原 text（lower 后字节长度一致）
+                let q_bytes_lower = q_lower.len();
+                let end_bytes = pos + q_bytes_lower;
+                out.push((rest[pos..end_bytes.min(rest.len())].to_string(), true));
+                rest = &rest[end_bytes.min(rest.len())..];
+            }
+            None => {
+                if !rest.is_empty() { out.push((rest.to_string(), false)); }
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn render_hyperlink_run(
@@ -1210,6 +1588,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         }
     }
+    // 登录命令：--login 经 portable-pty 拉起 node.js 登录脚本（浏览器人工登录，
+    // cookie 加密入库 SQLite）。登录完退出，不进入 TUI。
+    if args.iter().any(|a| a == "--login" || a == "login") {
+        return run_login_cli();
+    }
     // 省略 ID 时用默认 546774（与官方 HTML 版示例帖一致）。
     // 过滤掉 --force-kitty 等选项，避免被当成帖子 ID。
     let initial = args.iter()
@@ -1238,6 +1621,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut app = App::new();
     app.input = initial;
+    // auth manager：从 SQLite 加载已登录 cookie（AES-GCM 解密）注入请求头。
+    // 未登录时静默跳过（搜索/文章 API 匿名也可用，仅部分功能需登录）。
+    if let Ok(header) = auth::cookie_header(".codemao.cn") {
+        if !header.is_empty() {
+            if let Ok(cv) = reqwest::header::HeaderValue::from_str(&header) {
+                app.client = reqwest::blocking::Client::builder()
+                    .default_headers(reqwest::header::HeaderMap::from_iter([(
+                        reqwest::header::COOKIE,
+                        cv,
+                    )]))
+                    .build()
+                    .unwrap_or_else(|_| reqwest::blocking::Client::new());
+                let (count, login_at) = auth::cookie_status();
+                app.status = format!("已加载登录凭据（{} 条 Cookie，登录于 {}）", count, login_at.unwrap_or_else(|| "?".into()));
+            }
+        }
+    }
     // 启动即载入指定帖子（默认 546774，与官方 HTML 版示例帖一致）。
     app.load();
     // TUI 主体包在闭包里：无论正常退出还是 `?` 错误传播，都走下面的清理，
@@ -1252,6 +1652,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = terminal.show_cursor();
 
     result
+}
+
+/// `--login` 命令：经 portable-pty 拉起 node.js 登录脚本，cookie 加密入库。
+/// 登录是人工参与流程（浏览器里扫码/输账号），直接在当前终端透传进度，不进 TUI。
+fn run_login_cli() -> Result<(), Box<dyn std::error::Error>> {
+    eprintln!("[bcm-viewer-cli] 启动网页登录（需要 Node.js + Playwright + Chromium）...");
+    match web_login::run_web_login() {
+        Ok((code, written, replaced)) => {
+            if code != 0 {
+                eprintln!("[bcm-viewer-cli] 登录脚本退出码非 0: {}", code);
+                return Err(format!("登录脚本退出码 {}", code).into());
+            }
+            println!("[bcm-viewer-cli] ✓ 登录完成：写入 {} 条 Cookie（覆盖 {} 条）", written, replaced);
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("[bcm-viewer-cli] 登录失败: {}", e);
+            Err(e.into())
+        }
+    }
 }
 
 fn run_tui(app: &mut App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<(), Box<dyn std::error::Error>> {
@@ -1356,19 +1776,34 @@ fn run_tui(app: &mut App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>)
                     KeyCode::Char('+') if key.modifiers.contains(KeyModifiers::CONTROL) => app.scroll_focused(1),
                     KeyCode::Char('=') if key.modifiers.contains(KeyModifiers::CONTROL) => app.scroll_focused(1),
                     KeyCode::Esc => {
-                        if app.dismissed_notice() { /* 关闭通知，不退出 */ }
+                        if app.commenting { app.stop_comment(); }
+                        else if app.search_results.is_some() { app.clear_search(); }
+                        else if app.searching { app.clear_search(); }
+                        else if app.dismissed_notice() { /* 关闭通知，不退出 */ }
                         else if app.selection.is_some() { app.clear_selection(); app.status = "已取消选区".into(); }
                         else if app.lightbox.is_some() { app.close_lightbox(); }
+                        else if !app.search_query.is_empty() { app.clear_search(); }
                         else { break Ok(()); }
                     }
-                    KeyCode::Tab if app.lightbox.is_none() => {
+                    // 搜索模式：Enter 确认查询词（不触发读取帖子）
+                    KeyCode::Enter if app.searching => app.confirm_search(),
+                    // 评论模式：Enter 发送评论（需登录）
+                    KeyCode::Enter if app.commenting => app.send_comment(),
+                    KeyCode::Tab if app.lightbox.is_none() && !app.searching => {
                         app.focused_pane = match app.focused_pane { Pane::Article => Pane::Comments, Pane::Comments => Pane::Article };
                     }
-                    KeyCode::BackTab if app.lightbox.is_none() => {
+                    KeyCode::BackTab if app.lightbox.is_none() && !app.searching => {
                         app.focused_pane = match app.focused_pane { Pane::Article => Pane::Comments, Pane::Comments => Pane::Article };
                     }
-                    KeyCode::Enter => app.load(),
+                    KeyCode::Enter if !app.searching && !app.commenting => app.load(),
                     KeyCode::Char('m') => app.load_replies(),
+                    // 搜索：/ 进入搜索模式（非搜索/评论态、非灯箱、无选区时）
+                    KeyCode::Char('/') if !app.searching && !app.commenting && app.lightbox.is_none() && app.selection.is_none() => app.start_search(),
+                    // 评论：a 进入评论输入模式（已加载帖子、非搜索/评论态、非灯箱时）
+                    KeyCode::Char('a') if !app.searching && !app.commenting && app.lightbox.is_none() && app.selection.is_none() && !key.modifiers.contains(KeyModifiers::CONTROL) => app.start_comment(),
+                    // n / N 跳转下一个 / 上一个匹配（有查询词时）
+                    KeyCode::Char('n') if !app.searching && app.search_results.is_none() && !app.search_query.is_empty() && !key.modifiers.contains(KeyModifiers::CONTROL) => app.cycle_search_match(1),
+                    KeyCode::Char('N') if !app.searching && app.search_results.is_none() && !app.search_query.is_empty() && !key.modifiers.contains(KeyModifiers::CONTROL) => app.cycle_search_match(-1),
                     // 有选区时 y 复制；Esc 取消选区（无选区时 Esc 才退出）
                     KeyCode::Char('y') if app.selection.is_some() && !key.modifiers.contains(KeyModifiers::CONTROL) => {
                         let text = app.selected_text(&app.screen_text);
@@ -1396,15 +1831,26 @@ fn run_tui(app: &mut App, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>)
                     KeyCode::Char('k') | KeyCode::Char('p') if app.lightbox.is_some() => { let _ = app.change_lightbox(-1); }
                     KeyCode::Char('l') if app.lightbox.is_some() => { let _ = app.change_lightbox(1); }
                     KeyCode::Char('h') if app.lightbox.is_some() => { let _ = app.change_lightbox(-1); }
+                    // 有搜索结果列表时 j/k 移动高亮（须在 Char(c) 通配臂之前）
+                    KeyCode::Char('j') if app.search_results.is_some() && !key.modifiers.contains(KeyModifiers::CONTROL) => app.move_search_sel(1),
+                    KeyCode::Char('k') if app.search_results.is_some() && !key.modifiers.contains(KeyModifiers::CONTROL) => app.move_search_sel(-1),
+                    // 评论模式：所有字符键入路由到专用评论输入区（含 a/m/g 等字母）
+                    KeyCode::Char(c) if app.commenting => {
+                        if key.modifiers.contains(KeyModifiers::CONTROL) { continue; }
+                        app.comment_input.push(c);
+                    }
                     KeyCode::Char(c) => {
                         if key.modifiers.contains(KeyModifiers::CONTROL) { continue; }
-                        app.input.push(c);
+                        if app.searching { app.input.push(c); } else { app.input.push(c); }
                     }
+                    KeyCode::Backspace if app.commenting => { app.comment_input.pop(); }
                     KeyCode::Backspace if app.lightbox.is_none() => { app.input.pop(); }
                     KeyCode::Down if app.lightbox.is_some() => { let _ = app.change_lightbox(1); }
                     KeyCode::Up if app.lightbox.is_some() => { let _ = app.change_lightbox(-1); }
                     KeyCode::Right | KeyCode::PageDown if app.lightbox.is_some() => { let _ = app.change_lightbox(1); }
                     KeyCode::Left | KeyCode::PageUp if app.lightbox.is_some() => { let _ = app.change_lightbox(-1); }
+                    KeyCode::Down if app.search_results.is_some() => app.move_search_sel(1),
+                    KeyCode::Up if app.search_results.is_some() => app.move_search_sel(-1),
                     KeyCode::Down => app.scroll_focused(if key.modifiers.contains(KeyModifiers::CONTROL) { 1 } else { 3 }),
                     KeyCode::Up => app.scroll_focused(if key.modifiers.contains(KeyModifiers::CONTROL) { -1 } else { -3 }),
                     KeyCode::PageDown => app.scroll_focused(20),
@@ -1972,5 +2418,46 @@ mod async_base64_tests {
         app.replies_loading = true;
         app.load_replies(); // no post id; returns before spawning; no panic
         app.replies_loading = false;
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn split_search_runs_case_insensitive() {
+        let runs = split_search_runs("Hello World, hello again", "hello");
+        // 两个匹配段 + 中间/尾部普通段
+        let matches: Vec<_> = runs.iter().filter(|(_, m)| *m).collect();
+        assert_eq!(matches.len(), 2, "runs={:?}", runs);
+        assert_eq!(matches[0].0, "Hello");
+        assert_eq!(matches[1].0, "hello");
+    }
+
+    #[test]
+    fn split_search_runs_utf8_safe() {
+        // 中文查询：匹配段与上下文都完整保留，不 panic、不切坏字符
+        let runs = split_search_runs("前文搜索词后文", "搜索词");
+        let joined: String = runs.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(joined, "前文搜索词后文");
+        let matches: Vec<_> = runs.iter().filter(|(_, m)| *m).collect();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].0, "搜索词");
+    }
+
+    #[test]
+    fn split_search_runs_no_match_returns_whole() {
+        let runs = split_search_runs("nothing here", "xyz");
+        assert_eq!(runs.len(), 1);
+        assert!(!runs[0].1);
+        assert_eq!(runs[0].0, "nothing here");
+    }
+
+    #[test]
+    fn split_search_runs_empty_query_returns_whole() {
+        let runs = split_search_runs("any text", "");
+        assert_eq!(runs.len(), 1);
+        assert!(!runs[0].1);
     }
 }
